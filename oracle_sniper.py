@@ -184,13 +184,24 @@ def next_shape_config(index, configs):
     return configs[index % len(configs)]
 
 
+class RunDeadline(Exception):
+    """Internal signal: the retry window ended without an instance."""
+
+
+def transient_from_exception(err):
+    """Wrap an unexpected exception so its message cannot be misclassified."""
+    return SimpleNamespace(status=None, code=type(err).__name__, message=str(err), transient=True)
+
+
 def backoff_delay(consecutive_429, base, maximum=120):
     """Capped exponential backoff for HTTP 429 responses."""
     return min(30 * (2 ** consecutive_429), maximum)
 
 
 def classify_launch_error(err):
-    """Classify a launch failure. 429 wins over 'capacity' in its message."""
+    """Classify a failure. 429 wins over 'capacity' in its message."""
+    if getattr(err, "transient", False):
+        return "transient"
     status = getattr(err, "status", None)
     text = f"{getattr(err, 'code', '')} {getattr(err, 'message', '')}".lower()
     if status == 429:
@@ -215,6 +226,30 @@ def handle_launch_error(err, consecutive_429, email_sent):
         action = "retry" if email_sent else "warn"
         return action, 300, 0, True
     return "retry", RETRY_INTERVAL * 2, 0, email_sent
+
+
+def retry_call(fn, deadline, consecutive_429=0, email_sent=False):
+    """Call an OCI API, retrying transient failures until the deadline.
+
+    Configuration failures use fail() (SystemExit) and are never caught here.
+    """
+    while True:
+        try:
+            return fn(), consecutive_429, email_sent
+        except oci.exceptions.InvalidConfig:
+            raise
+        except Exception as err:
+            classified = err if isinstance(err, oci.exceptions.ServiceError) else transient_from_exception(err)
+            action, wait, consecutive_429, email_sent = handle_launch_error(
+                classified, consecutive_429, email_sent
+            )
+            kind = classify_launch_error(classified)
+            log(f"{kind} during OCI call - retrying in {wait}s")
+            if action == "warn":
+                send_email(f"OCI sniper warning: {kind}", describe_error(classified))
+            if time.time() + wait > deadline:
+                raise RunDeadline()
+            time.sleep(wait)
 
 
 def find_existing_instance(compute):
@@ -316,89 +351,108 @@ def run():
     compute = oci.core.ComputeClient(OCI_CONFIG)
     network = oci.core.VirtualNetworkClient(OCI_CONFIG)
 
-    if find_existing_instance(compute):
-        log("Instance already exists. Nothing to do.")
-        set_github_output("done", "true")
-        return
-
-    ad = pick_availability_domain(identity)
-    subnet_id = pick_subnet(network)
-    image_id = pick_image(compute)
-    sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
-    log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
-
     deadline = time.time() + RUN_MINUTES * 60
-    attempt = 0
     consecutive_429 = 0
     email_sent = False
-    while True:
-        attempt += 1
-        ocpus, mem = next_shape_config(attempt - 1, SHAPE_CONFIGS)
-        size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-        details = oci.core.models.LaunchInstanceDetails(
-            compartment_id=COMPARTMENT,
-            availability_domain=ad,
-            display_name=DISPLAY_NAME,
-            shape=SHAPE,
-            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=ocpus, memory_in_gbs=mem
-            ) if IS_FLEX else None,
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_id, assign_public_ip=True
-            ),
-            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+    try:
+        existing, consecutive_429, email_sent = retry_call(
+            lambda: find_existing_instance(compute), deadline, consecutive_429, email_sent
         )
-        try:
-            inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-        except oci.exceptions.ServiceError as err:
-            kind = classify_launch_error(err)
-            action, wait, consecutive_429, email_sent = handle_launch_error(
-                err, consecutive_429, email_sent
-            )
-            log(f"#{attempt} {size}: {kind}" + (" (warning sent)" if action == "warn" else ""))
-            if action == "warn":
-                send_email(f"OCI sniper warning: {kind}", describe_error(err))
-        except Exception as err:
-            unexpected = SimpleNamespace(status=None, code=type(err).__name__, message=str(err))
-            _, wait, consecutive_429, email_sent = handle_launch_error(
-                unexpected, consecutive_429, email_sent
-            )
-            log(f"#{attempt} {size}: transient {type(err).__name__} - retrying")
-        else:
-            mask(inst.id)
-            log(f"Launch accepted with {size}! Waiting for RUNNING...")
-            state = wait_until_running(compute, inst.id)
-            if state in ("TERMINATED", "TERMINATING"):
-                log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                wait, consecutive_429 = RETRY_INTERVAL * 2, 0
-            else:
-                ip = public_ip_of(compute, network, inst.id)
-                mask(ip)
-                ip_text = ip or "(not assigned yet - check the console)"
-                log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-                send_email(
-                    "OCI instance created",
-                    f"Your Oracle Cloud instance is ready.\n\n"
-                    f"Name:      {DISPLAY_NAME}\n"
-                    f"Shape:     {SHAPE} ({size} RAM)\n"
-                    f"Region:    {OCI_CONFIG['region']}\n"
-                    f"State:     {state}\n"
-                    f"Public IP: {ip_text}\n"
-                    f"OCID:      {inst.id}\n\n"
-                    f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                    f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                    f"The GitHub workflow will now disable itself.\n",
-                )
-                set_github_output("done", "true")
-                return
-
-        if time.time() + wait > deadline:
-            log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+        if existing:
+            log("Instance already exists. Nothing to do.")
+            set_github_output("done", "true")
             return
-        time.sleep(wait)
+
+        ad, consecutive_429, email_sent = retry_call(
+            lambda: pick_availability_domain(identity), deadline, consecutive_429, email_sent
+        )
+        subnet_id, consecutive_429, email_sent = retry_call(
+            lambda: pick_subnet(network), deadline, consecutive_429, email_sent
+        )
+        image_id, consecutive_429, email_sent = retry_call(
+            lambda: pick_image(compute), deadline, consecutive_429, email_sent
+        )
+        sizes = ", ".join(f"{o:g} OCPU/{m:g} GB" for o, m in SHAPE_CONFIGS) if IS_FLEX else "fixed size"
+        log(f"Region {OCI_CONFIG['region']} | {SHAPE} | trying: {sizes}")
+
+        attempt = 0
+        while True:
+            attempt += 1
+            ocpus, mem = next_shape_config(attempt - 1, SHAPE_CONFIGS)
+            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+            details = oci.core.models.LaunchInstanceDetails(
+                compartment_id=COMPARTMENT,
+                availability_domain=ad,
+                display_name=DISPLAY_NAME,
+                shape=SHAPE,
+                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=ocpus, memory_in_gbs=mem
+                ) if IS_FLEX else None,
+                source_details=oci.core.models.InstanceSourceViaImageDetails(
+                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+                ),
+                create_vnic_details=oci.core.models.CreateVnicDetails(
+                    subnet_id=subnet_id, assign_public_ip=True
+                ),
+                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+            )
+            try:
+                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
+            except oci.exceptions.ServiceError as err:
+                action, wait, consecutive_429, email_sent = handle_launch_error(
+                    err, consecutive_429, email_sent
+                )
+                kind = classify_launch_error(err)
+                log(f"#{attempt} {size}: {kind}" + (" (warning sent)" if action == "warn" else ""))
+                if action == "warn":
+                    send_email(f"OCI sniper warning: {kind}", describe_error(err))
+            except Exception as err:
+                unexpected = transient_from_exception(err)
+                _, wait, consecutive_429, email_sent = handle_launch_error(
+                    unexpected, consecutive_429, email_sent
+                )
+                log(f"#{attempt} {size}: transient {type(err).__name__} - retrying")
+            else:
+                mask(inst.id)
+                log(f"Launch accepted with {size}! Waiting for RUNNING...")
+                state, consecutive_429, email_sent = retry_call(
+                    lambda: wait_until_running(compute, inst.id),
+                    time.time() + 600, consecutive_429, email_sent,
+                )
+                if state in ("TERMINATED", "TERMINATING"):
+                    log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+                    wait, consecutive_429 = RETRY_INTERVAL * 2, 0
+                else:
+                    ip, consecutive_429, email_sent = retry_call(
+                        lambda: public_ip_of(compute, network, inst.id),
+                        time.time() + 600, consecutive_429, email_sent,
+                    )
+                    mask(ip)
+                    ip_text = ip or "(not assigned yet - check the console)"
+                    log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
+                    send_email(
+                        "OCI instance created",
+                        f"Your Oracle Cloud instance is ready.\n\n"
+                        f"Name:      {DISPLAY_NAME}\n"
+                        f"Shape:     {SHAPE} ({size} RAM)\n"
+                        f"Region:    {OCI_CONFIG['region']}\n"
+                        f"State:     {state}\n"
+                        f"Public IP: {ip_text}\n"
+                        f"OCID:      {inst.id}\n\n"
+                        f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+                        f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
+                        f"The GitHub workflow will now disable itself.\n",
+                    )
+                    set_github_output("done", "true")
+                    return
+
+            if time.time() + wait > deadline:
+                log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
+                return
+            time.sleep(wait)
+    except RunDeadline:
+        log("No capacity this run. Next scheduled run will retry.")
+        return
 
 
 def main():
@@ -406,15 +460,15 @@ def main():
     try:
         run()
     except oci.exceptions.ServiceError as err:
-        hint = ""
         if err.status in (401, 404):
             hint = " (check OCI_USER_OCID / OCI_TENANCY_OCID / OCI_FINGERPRINT / OCI_PRIVATE_KEY and policies)"
-        fail(describe_error(err) + hint)
+            fail(describe_error(err) + hint)
+        log(f"Transient OCI error - cron will retry: {describe_error(err)}")
     except oci.exceptions.InvalidConfig as err:
         fields = err.args[0] if err.args and isinstance(err.args[0], dict) else {}
         fail(f"Invalid OCI config, check these secrets: {', '.join(fields) or 'unknown'}")
     except Exception as err:
-        fail(f"{type(err).__name__}: {err}")
+        log(f"Transient error - cron will retry: {type(err).__name__}: {redact(err)}")
 
 
 if __name__ == "__main__":

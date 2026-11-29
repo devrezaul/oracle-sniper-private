@@ -132,3 +132,67 @@ def test_run_never_stops_on_limit_exceeded(monkeypatch):
 
     assert outputs == []
     assert len(emails) == 1
+
+
+def test_run_warns_once_across_multiple_limit_attempts(monkeypatch):
+    clock = [0.0]
+
+    def launch(details, retry_strategy=None):
+        raise service_error(400, "LimitExceeded", "service limit exceeded")
+
+    emails, outputs = stub_run_environment(monkeypatch, launch, clock)
+    monkeypatch.setattr(oracle_sniper, "RUN_MINUTES", 12)
+
+    oracle_sniper.run()
+
+    assert outputs == []
+    assert len(emails) == 1
+
+
+def test_capacity_resets_429_streak():
+    capacity = SimpleNamespace(status=400, code="Capacity", message="out of host capacity")
+    rate_limited = SimpleNamespace(status=429, code="TooManyRequests", message="slow down")
+    _, _, streak, _ = handle_launch_error(capacity, 2, False)
+
+    assert streak == 0
+    assert handle_launch_error(rate_limited, streak, False)[1] == 30
+
+
+def test_unexpected_exception_never_classifies_as_limit():
+    err = SimpleNamespace(status=None, code="ValueError", message="quota limit reached", transient=True)
+
+    assert classify_launch_error(err) == "transient"
+
+
+def test_run_retries_transient_discovery_error(monkeypatch):
+    clock = [0.0]
+    seen = []
+
+    def launch(details, retry_strategy=None):
+        seen.append(details.shape_config.ocpus)
+        raise service_error(400, "Capacity", "Out of host capacity")
+
+    stub_run_environment(monkeypatch, launch, clock)
+    calls = []
+
+    def flaky_find(compute):
+        calls.append(1)
+        if len(calls) == 1:
+            raise service_error(429, "TooManyRequests", "slow down")
+        return None
+
+    monkeypatch.setattr(oracle_sniper, "find_existing_instance", flaky_find)
+
+    oracle_sniper.run()
+
+    assert len(calls) == 2
+    assert seen and seen[0] == 2.0
+
+
+def test_main_does_not_fail_on_transient_error(monkeypatch):
+    def boom():
+        raise oci.exceptions.ServiceError(500, "InternalError", {}, "oops")
+
+    monkeypatch.setattr(oracle_sniper, "run", boom)
+
+    oracle_sniper.main()
