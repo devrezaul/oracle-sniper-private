@@ -178,6 +178,44 @@ def is_capacity_error(err):
     return "capacity" in f"{err.code} {err.message}".lower()
 
 
+def next_shape_config(index, configs):
+    """One size per attempt, cycling through the configured free sizes."""
+    return configs[index % len(configs)]
+
+
+def backoff_delay(consecutive_429, base, maximum=120):
+    """Capped exponential backoff for HTTP 429 responses."""
+    return min(30 * (2 ** consecutive_429), maximum)
+
+
+def classify_launch_error(err):
+    """Classify a launch failure. 429 wins over 'capacity' in its message."""
+    status = getattr(err, "status", None)
+    text = f"{getattr(err, 'code', '')} {getattr(err, 'message', '')}".lower()
+    if status == 429:
+        return "rate_limited"
+    if "capacity" in text:
+        return "capacity"
+    if "limit" in text:
+        return "limit"
+    if status in (401, 404):
+        return "auth"
+    return "transient"
+
+
+def handle_launch_error(err, consecutive_429, email_sent):
+    """Return (action, wait, consecutive_429, email_sent) - action is never 'stop'."""
+    kind = classify_launch_error(err)
+    if kind == "rate_limited":
+        return "retry", backoff_delay(consecutive_429, RETRY_INTERVAL), consecutive_429 + 1, email_sent
+    if kind == "capacity":
+        return "retry", RETRY_INTERVAL, 0, email_sent
+    if kind in ("limit", "auth"):
+        action = "retry" if email_sent else "warn"
+        return action, 300, 0, True
+    return "retry", RETRY_INTERVAL * 2, 0, email_sent
+
+
 def find_existing_instance(compute):
     instances = oci.pagination.list_call_get_all_results(
         compute.list_instances, compartment_id=COMPARTMENT, display_name=DISPLAY_NAME
