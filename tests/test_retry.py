@@ -1,6 +1,8 @@
 import os
 from types import SimpleNamespace
 
+import oci
+
 os.environ.setdefault("OCI_TENANCY_OCID", "ocid1.tenancy.oc1..test")
 os.environ.setdefault("OCI_USER_OCID", "ocid1.user.oc1..test")
 os.environ.setdefault("OCI_FINGERPRINT", "aa:bb")
@@ -8,12 +10,42 @@ os.environ.setdefault("OCI_PRIVATE_KEY", "dummy")
 os.environ.setdefault("SSH_PUBLIC_KEY", "ssh-rsa dummy")
 os.environ["RETRY_INTERVAL_SECONDS"] = "20"
 
+import oracle_sniper
 from oracle_sniper import (
     backoff_delay,
     classify_launch_error,
     handle_launch_error,
     next_shape_config,
 )
+
+
+def service_error(status, code, message):
+    return oci.exceptions.ServiceError(status, code, {}, message)
+
+
+def stub_run_environment(monkeypatch, launch, clock):
+    fake_time = SimpleNamespace(
+        time=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        strftime=lambda fmt: "00:00:00",
+    )
+    monkeypatch.setattr(oracle_sniper, "time", fake_time)
+    monkeypatch.setattr(oci.identity, "IdentityClient", lambda config: object())
+    monkeypatch.setattr(oci.core, "ComputeClient", lambda config: SimpleNamespace(launch_instance=launch))
+    monkeypatch.setattr(oci.core, "VirtualNetworkClient", lambda config: object())
+    monkeypatch.setattr(oracle_sniper, "find_existing_instance", lambda compute: None)
+    monkeypatch.setattr(oracle_sniper, "pick_availability_domain", lambda identity: "ad")
+    monkeypatch.setattr(oracle_sniper, "pick_subnet", lambda network: "subnet")
+    monkeypatch.setattr(oracle_sniper, "pick_image", lambda compute: "image")
+    monkeypatch.setattr(oracle_sniper, "SHAPE_CONFIGS", [(2.0, 12.0), (1.0, 6.0)])
+    monkeypatch.setattr(oracle_sniper, "IS_FLEX", True)
+    monkeypatch.setattr(oracle_sniper, "RETRY_INTERVAL", 20)
+    monkeypatch.setattr(oracle_sniper, "RUN_MINUTES", 1)
+    emails = []
+    outputs = []
+    monkeypatch.setattr(oracle_sniper, "send_email", lambda subject, body: emails.append(subject))
+    monkeypatch.setattr(oracle_sniper, "set_github_output", lambda key, value: outputs.append((key, value)))
+    return emails, outputs
 
 
 def test_next_shape_config_alternates_and_wraps():
@@ -69,3 +101,34 @@ def test_rate_limit_uses_capped_backoff():
 def test_capacity_uses_short_interval():
     err = SimpleNamespace(status=400, code="Capacity", message="out of host capacity")
     assert handle_launch_error(err, 3, True) == ("retry", 20, 0, True)
+
+
+def test_run_tries_one_shape_per_attempt(monkeypatch):
+    clock = [0.0]
+    seen = []
+
+    def launch(details, retry_strategy=None):
+        seen.append(details.shape_config.ocpus)
+        raise service_error(400, "Capacity", "Out of host capacity")
+
+    emails, outputs = stub_run_environment(monkeypatch, launch, clock)
+
+    oracle_sniper.run()
+
+    assert seen == [2.0, 1.0, 2.0, 1.0]
+    assert outputs == []
+    assert emails == []
+
+
+def test_run_never_stops_on_limit_exceeded(monkeypatch):
+    clock = [0.0]
+
+    def launch(details, retry_strategy=None):
+        raise service_error(400, "LimitExceeded", "service limit exceeded")
+
+    emails, outputs = stub_run_environment(monkeypatch, launch, clock)
+
+    oracle_sniper.run()
+
+    assert outputs == []
+    assert len(emails) == 1

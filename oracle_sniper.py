@@ -18,6 +18,7 @@ import smtplib
 import sys
 import time
 from email.message import EmailMessage
+from types import SimpleNamespace
 
 import oci
 
@@ -328,81 +329,71 @@ def run():
 
     deadline = time.time() + RUN_MINUTES * 60
     attempt = 0
+    consecutive_429 = 0
+    email_sent = False
     while True:
         attempt += 1
-        wait = RETRY_INTERVAL
-        limit_hits = 0
-
-        for ocpus, mem in SHAPE_CONFIGS:
-            size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
-            details = oci.core.models.LaunchInstanceDetails(
-                compartment_id=COMPARTMENT,
-                availability_domain=ad,
-                display_name=DISPLAY_NAME,
-                shape=SHAPE,
-                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                    ocpus=ocpus, memory_in_gbs=mem
-                ) if IS_FLEX else None,
-                source_details=oci.core.models.InstanceSourceViaImageDetails(
-                    image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
-                ),
-                create_vnic_details=oci.core.models.CreateVnicDetails(
-                    subnet_id=subnet_id, assign_public_ip=True
-                ),
-                metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+        ocpus, mem = next_shape_config(attempt - 1, SHAPE_CONFIGS)
+        size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
+        details = oci.core.models.LaunchInstanceDetails(
+            compartment_id=COMPARTMENT,
+            availability_domain=ad,
+            display_name=DISPLAY_NAME,
+            shape=SHAPE,
+            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                ocpus=ocpus, memory_in_gbs=mem
+            ) if IS_FLEX else None,
+            source_details=oci.core.models.InstanceSourceViaImageDetails(
+                image_id=image_id, boot_volume_size_in_gbs=BOOT_VOLUME_GB
+            ),
+            create_vnic_details=oci.core.models.CreateVnicDetails(
+                subnet_id=subnet_id, assign_public_ip=True
+            ),
+            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
+        )
+        try:
+            inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
+        except oci.exceptions.ServiceError as err:
+            kind = classify_launch_error(err)
+            action, wait, consecutive_429, email_sent = handle_launch_error(
+                err, consecutive_429, email_sent
             )
-            try:
-                inst = compute.launch_instance(details, retry_strategy=NO_RETRY).data
-            except oci.exceptions.ServiceError as err:
-                if is_capacity_error(err):
-                    log(f"#{attempt} {size}: out of capacity")
-                    time.sleep(3)
-                    continue
-                if err.status == 429:
-                    log(f"#{attempt} rate limited (429) - backing off")
-                    wait = RETRY_INTERVAL * 3
-                    break
-                if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
-                    # Quota partly used elsewhere? A smaller size may still fit.
-                    log(f"#{attempt} {size}: service limit exceeded")
-                    limit_hits += 1
-                    if limit_hits == len(SHAPE_CONFIGS):
-                        send_email(
-                            "OCI sniper stopped: limit exceeded",
-                            f"Every size was refused with a limit error:\n{err.message}\n\n"
-                            "You probably already use your free A1 quota on another instance.",
-                        )
-                        set_github_output("done", "true")
-                        return
-                    continue
-                raise
-
+            log(f"#{attempt} {size}: {kind}" + (" (warning sent)" if action == "warn" else ""))
+            if action == "warn":
+                send_email(f"OCI sniper warning: {kind}", describe_error(err))
+        except Exception as err:
+            unexpected = SimpleNamespace(status=None, code=type(err).__name__, message=str(err))
+            _, wait, consecutive_429, email_sent = handle_launch_error(
+                unexpected, consecutive_429, email_sent
+            )
+            log(f"#{attempt} {size}: transient {type(err).__name__} - retrying")
+        else:
             mask(inst.id)
             log(f"Launch accepted with {size}! Waiting for RUNNING...")
             state = wait_until_running(compute, inst.id)
             if state in ("TERMINATED", "TERMINATING"):
                 log(f"Instance went to {state} (capacity reclaimed). Retrying.")
-                continue
-
-            ip = public_ip_of(compute, network, inst.id)
-            mask(ip)
-            ip_text = ip or "(not assigned yet - check the console)"
-            log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
-            send_email(
-                "OCI instance created",
-                f"Your Oracle Cloud instance is ready.\n\n"
-                f"Name:      {DISPLAY_NAME}\n"
-                f"Shape:     {SHAPE} ({size} RAM)\n"
-                f"Region:    {OCI_CONFIG['region']}\n"
-                f"State:     {state}\n"
-                f"Public IP: {ip_text}\n"
-                f"OCID:      {inst.id}\n\n"
-                f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
-                f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
-                f"The GitHub workflow will now disable itself.\n",
-            )
-            set_github_output("done", "true")
-            return
+                wait, consecutive_429 = RETRY_INTERVAL * 2, 0
+            else:
+                ip = public_ip_of(compute, network, inst.id)
+                mask(ip)
+                ip_text = ip or "(not assigned yet - check the console)"
+                log(f"SUCCESS: instance is {state}. Details sent by email (not logged).")
+                send_email(
+                    "OCI instance created",
+                    f"Your Oracle Cloud instance is ready.\n\n"
+                    f"Name:      {DISPLAY_NAME}\n"
+                    f"Shape:     {SHAPE} ({size} RAM)\n"
+                    f"Region:    {OCI_CONFIG['region']}\n"
+                    f"State:     {state}\n"
+                    f"Public IP: {ip_text}\n"
+                    f"OCID:      {inst.id}\n\n"
+                    f"Connect:   ssh -i <your-private-key> ubuntu@{ip_text}\n"
+                    f"(Oracle Linux images use the user 'opc' instead of 'ubuntu'.)\n\n"
+                    f"The GitHub workflow will now disable itself.\n",
+                )
+                set_github_output("done", "true")
+                return
 
         if time.time() + wait > deadline:
             log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
