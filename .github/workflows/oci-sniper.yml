@@ -62,6 +62,13 @@ jobs:
           RETRY_INTERVAL_SECONDS: ${{ vars.RETRY_INTERVAL_SECONDS }}
         run: python oracle_sniper.py
 
+      - name: Queue next run (no instance yet)
+        if: steps.snipe.outputs.done != 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run oci-sniper.yml --repo "${{ github.repository }}" --ref main
+
       - name: Disable this workflow (instance obtained)
         if: steps.snipe.outputs.done == 'true'
         env:
