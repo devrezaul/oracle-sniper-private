@@ -4,9 +4,10 @@ Oracle Cloud's **Always Free ARM instance** (`VM.Standard.A1.Flex`, up to 2 OCPU
 is often unavailable in popular regions such as Mumbai, Hyderabad, Frankfurt or Ashburn,
 failing with **"Out of host capacity"**.
 
-This project runs on **GitHub Actions** every 15 minutes, retries the launch about once a
-minute, and as soon as Oracle has capacity it creates the instance and **emails you** the
-details. After success the workflow **disables itself**.
+This project runs on **GitHub Actions** continuously: when a run finishes without an instance it
+queues the next run immediately (cron `*/5` is only a fallback). Each run retries one size at a
+time every 20 s, with capped backoff on rate limits. As soon as Oracle has capacity it creates the
+instance and **emails you** the details. After success the workflow **disables itself**.
 
 - Free: GitHub Actions minutes are unlimited for public repositories
 - No PC or server has to stay on
@@ -19,7 +20,7 @@ details. After success the workflow **disables itself**.
 1. Checks whether an instance with the same name already exists (if so, it stops).
 2. Auto-detects the availability domain, a public subnet and the latest Ubuntu 24.04 ARM image.
 3. Tries the configured sizes in order, by default `2 OCPU/12 GB` → `1/6`.
-4. On "out of capacity" it waits 60 s and retries; on `429 TooManyRequests` it backs off 3x longer.
+4. On "out of capacity" it waits 20 s and retries; on `429 TooManyRequests` it backs off 30 → 60 → 120 s.
 5. On success it waits until the instance is `RUNNING`, sends the public IP and OCID **by email
    only**, and disables the workflow.
 
@@ -93,7 +94,7 @@ Optional **Variables** (same page, *Variables* tab). These are not secret and ar
 [10:01:13] Region ap-mumbai-1 | VM.Standard.A1.Flex | trying: 2 OCPU/12 GB, 1 OCPU/6 GB
 [10:01:14] #1 2 OCPU/12 GB: out of capacity
 ```
-After that the schedule keeps it running. When you get the email, connect with:
+After that the next run is queued automatically; the schedule is only a fallback. When you get the email, connect with:
 ```bash
 ssh -i oci_ssh ubuntu@<PUBLIC_IP>
 ```

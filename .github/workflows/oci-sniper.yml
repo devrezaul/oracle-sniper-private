@@ -63,7 +63,7 @@ jobs:
         run: python oracle_sniper.py
 
       - name: Queue next run (no instance yet)
-        if: steps.snipe.outputs.done != 'true'
+        if: ${{ !cancelled() && steps.snipe.outputs.done != 'true' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
